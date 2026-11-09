@@ -15,7 +15,7 @@ ALLOWED = frozenset({
     ('load', 'impact'), ('load', 'propose'),
     ('impact', 'propose'),
     ('propose', 'validate'), ('propose', 'clarify'),
-    ('validate', 'reflect'), ('validate', 'clarify'),
+    ('validate', 'reflect'), ('validate', 'clarify'), ('validate', 'save_draft'),
     ('reflect', 'save_draft'), ('reflect', 'revise'), ('reflect', 'clarify'),
     ('revise', 'validate'), ('revise', 'clarify'),
     ('save_draft', 'review'),

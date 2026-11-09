@@ -28,7 +28,34 @@ UNDERSTANDING = {'mode': 'compose', 'scope': SCOPE, 'constraints': [], 'assumpti
 APPROVED = {'verdict': 'ok', 'findings': [], 'summary': ''}
 
 
-# 自然语言发起：理解范围、生成候选、复核通过后进入待审阅。
+def add_confirmed_version(client, pid):
+    with client.app.state.sessions() as session:
+        script = Script(project_id=pid, version_number=2, title='新版', content='新版正文',
+                        status='confirmed', confirmed_at='2026-11-05')
+        session.add(script)
+        session.flush()
+        scene = SceneBreakdown(script_id=script.id, sort_order=1, scene_number='1', location='走廊')
+        session.add(scene)
+        session.flush()
+        latest = scene.id
+        session.commit()
+        return latest
+
+
+# 模拟升级前已生成候选但尚在等待补充的运行。
+def waiting_candidate(client, pid, proposal):
+    from backend.agent.state import new_state
+    from backend.dao import agent as dao
+    message = '保留无关安排，编排开拍第一周'
+    with client.app.state.sessions() as session:
+        work = dao.add_run(session, pid, mode='compose', request_text=message,
+                           state=new_state(message=message, scope=SCOPE, candidate=proposal))
+        work.status, work.current_step = 'waiting_input', 'clarify'
+        session.commit()
+        return work.id
+
+
+# 自然语言发起：程序检查后直接进入审阅。
 def test_natural_language_run_creates_model_draft(client, monkeypatch):
     pid, root, scenes = setup(client)
     calls = fake_model(monkeypatch, lambda index, name: {
@@ -42,37 +69,66 @@ def test_natural_language_run_creates_model_draft(client, monkeypatch):
     assert run['status'] == 'waiting_review'
     assert run['scope']['phase'] == SCOPE['phase']
     assert run['scope']['start_date'] == SCOPE['start_date']
-    assert calls == ['submit_understanding', 'submit_candidate', 'submit_review']
+    assert calls == ['submit_understanding', 'submit_candidate']
     assert run['draft']['validation']['origin'] == 'model'
     assert run['draft']['validation']['counts'] == {'task': 1, 'shooting': 1}
 
 
-# 复核发现问题后修正一轮，修正结果重新走程序检查并再次复核。
-def test_review_findings_trigger_single_revision(client, monkeypatch):
-    pid, root, scenes = setup(client)
-    first = candidate(scenes)
-    revised = candidate(scenes)
-    revised['operations'].append({'op_id': 'op-3', 'entity': 'project_task', 'action': 'add',
-                                  'temp_id': 't2', 'patch': {'title': '结清器材租金', 'phase': 'closing'},
-                                  'reason': '复核提出的收尾遗漏'})
+def test_deep_review_is_optional_and_preserves_draft(client, monkeypatch):
+    _, root, scenes = setup(client)
     finding = {'verdict': 'fixable', 'summary': '缺少收尾任务',
                'findings': [{'kind': 'omission', 'message': '缺少收尾任务', 'operation_ids': [],
                              'needs_user': False}]}
-
-    def responder(index, name):
-        if name == 'submit_understanding':
-            return UNDERSTANDING
-        if name == 'submit_candidate':
-            return first if index == 1 else revised
-        return finding if index == 2 else APPROVED
-
-    calls = fake_model(monkeypatch, responder)
-    run = client.post(root + '/runs', json={'message': '排开拍第一周'}).json()
+    calls = fake_model(monkeypatch, lambda _, name: candidate(scenes) if name == 'submit_candidate' else finding)
+    run = client.post(root + '/runs', json={'message': '排开拍第一周', 'scope': SCOPE}).json()
     assert run['status'] == 'waiting_review'
-    assert calls == ['submit_understanding', 'submit_candidate', 'submit_review',
-                     'submit_candidate', 'submit_review']
-    assert run['draft']['validation']['counts']['task'] == 2
-    assert run['draft']['validation']['origin'] == 'model'
+    assert calls == ['submit_candidate']
+    endpoint = root + f'/runs/{run["id"]}'
+    result = client.post(endpoint + '/deep-review', json={'revision': run['draft']['revision']})
+    assert result.status_code == 200, result.text
+    assert result.json()['findings'][0]['message'] == '缺少收尾任务'
+    assert calls == ['submit_candidate', 'submit_review']
+    assert client.get(endpoint).json()['draft'] == run['draft']
+
+
+def test_deep_review_sends_only_changes_and_relevant_evidence(client, monkeypatch):
+    from backend.ai import agent as ai_agent
+    pid, root, older = setup(client)
+    scene_id = add_confirmed_version(client, pid)
+    planning = f'/api/projects/{pid}/planning'
+    tasks = {}
+    for title in ('确认场地', '无关报销'):
+        revision = client.get(planning).json()['revision']
+        response = client.post(planning + '/tasks', json={'revision': revision, 'task': {
+            'title': title, 'description': '原始说明' * 400, 'planned_end': '2026-11-09',
+        }})
+        assert response.status_code == 200, response.text
+        tasks[title] = next(row['id'] for row in response.json()['tasks'] if row['title'] == title)
+
+    proposal = candidate([scene_id])
+    proposal['operations'][0] = {'op_id': 'op-1', 'entity': 'project_task', 'action': 'update',
+                                  'target_id': tasks['确认场地'], 'patch': {'planned_end': '2026-11-10'},
+                                  'reason': '配合拍摄'}
+    run = client.post(root + '/runs', json={'scope': SCOPE, 'message': '拍新版，场地截止改为11月10日',
+                                           'candidate': proposal}).json()
+    assert run['status'] == 'waiting_review'
+    captured = []
+
+    async def reflect(payload, **kwargs):
+        captured.append(payload)
+        return APPROVED
+
+    monkeypatch.setattr(ai_agent, 'reflect', reflect)
+    result = client.post(f'{root}/runs/{run["id"]}/deep-review', json={'revision': run['draft']['revision']})
+    assert result.status_code == 200, result.text
+    payload, = captured
+    assert [row['id'] for row in payload['scenes']] == [scene_id]
+    changes = payload['candidate']['operations']
+    assert changes[0]['before']['planned_end'] == '2026-11-09'
+    assert changes[0]['patch']['planned_end'] == '2026-11-10'
+    serialized = json.dumps(payload, ensure_ascii=False)
+    assert '原始说明' not in serialized and '无关报销' not in serialized
+    assert all(scene not in serialized for scene in older)
 
 
 # 制片自己提交的候选不做模型复核，不产生任何模型调用。
@@ -89,24 +145,121 @@ def test_manual_candidate_skips_model(client, monkeypatch):
     assert response.json()['reflect_status'] == 'skipped_manual'
 
 
-# 修正达到上限后不再自动改，转人工决定，运行停在等待补充。
-def test_revision_budget_stops_and_asks_user(client, monkeypatch):
+def test_latest_confirmed_version_is_the_only_generation_source(client, monkeypatch):
+    from backend.ai import agent as ai_agent
+    pid, root, older = setup(client)
+    latest = add_confirmed_version(client, pid)
+
+    async def propose(payload, **kwargs):
+        assert [row['id'] for row in payload['scenes']] == [latest]
+        assert payload['scenes'][0]['script_version'] == 2
+        return candidate([latest])
+
+    monkeypatch.setattr(ai_agent, 'propose', propose)
+    response = client.post(root + '/runs', json={'message': '编排拍摄', 'scope': SCOPE})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result['script_version'] == 2
+    assert result['draft']['validation']['uncovered'] == []
+    assert result['preview_operations'][1]['patch']['scene_id'] != older[0]
+
+
+def test_version_supplement_only_replans_missing_scenes(client, monkeypatch):
+    from backend.ai import agent as ai_agent
+    pid, root, older = setup(client)
+    latest = add_confirmed_version(client, pid)
+    proposal = candidate(older, origin='model')
+    run_id = waiting_candidate(client, pid, proposal)
+    endpoint = f'{root}/runs/{run_id}'
+    assert len(client.get(endpoint).json()['preview_operations']) == 2
+    calls = []
+
+    async def supplement(payload, **kwargs):
+        calls.append(payload)
+        changed = candidate([latest], origin='model')['operations'][1]
+        return {'operations': [changed], 'remove_operation_ids': ['op-1']}
+
+    monkeypatch.setattr(ai_agent, 'supplement', supplement)
+    response = client.post(endpoint + '/resume', json={
+        'expected_version': 0, 'decision': 'provide_input',
+        'message': '本次仅以 V2 的 1 场为准，V1 不参与排期。',
+    })
+    assert response.status_code == 200, response.text
+    run = response.json()
+    assert run['status'] == 'waiting_review'
+    assert len(calls) == 1 and calls[0]['missing_scene_ids'] == [latest]
+    assert calls[0]['message'] == '保留无关安排，编排开拍第一周'
+    operations = run['draft']['operations']
+    assert operations[0]['patch'] == proposal['operations'][0]['patch']
+    assert operations[1]['patch']['scene_id'] == latest
+
+
+def test_version_supplement_reuses_matching_candidate_without_model(client, monkeypatch):
+    pid, root, _ = setup(client)
+    latest = add_confirmed_version(client, pid)
+    proposal = candidate([latest], origin='model')
+    run_id = waiting_candidate(client, pid, proposal)
+    calls = fake_model(monkeypatch, lambda *_: {})
+    response = client.post(f'{root}/runs/{run_id}/resume', json={
+        'expected_version': 0, 'decision': 'provide_input', 'message': '只排 V2',
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()['status'] == 'waiting_review'
+    assert response.json()['draft']['operations'][1]['patch']['scene_id'] == latest
+    assert calls == []
+
+
+def test_text_supplement_merges_only_returned_operations(client, monkeypatch):
+    from backend.ai import agent as ai_agent
     pid, root, scenes = setup(client)
-    proposal = candidate(scenes)
-    finding = {'verdict': 'fixable', 'summary': '仍需调整',
-               'findings': [{'kind': 'requirement', 'message': '缺少用餐安排', 'operation_ids': [],
-                             'needs_user': False}]}
+    proposal = candidate(scenes, origin='model')
+    run_id = waiting_candidate(client, pid, proposal)
 
-    def responder(index, name):
-        return proposal if name == 'submit_candidate' else finding
+    async def supplement(payload, **kwargs):
+        assert payload['latest_supplement'] == '第一场下午拍'
+        assert len(payload['existing_operations']) == 2
+        updated = proposal['operations'][1]
+        return {'operations': [{**updated, 'patch': {**updated['patch'],
+                'start_at': '2026-11-10T14:00', 'end_at': '2026-11-10T16:00'}}]}
 
-    calls = fake_model(monkeypatch, responder)
-    run = client.post(root + '/runs', json={'message': '排开拍第一周', 'scope': SCOPE,
-                                            'mode': 'compose'}).json()
-    assert run['status'] == 'waiting_input'
-    assert run['draft'] is None
-    assert any('用餐' in question for question in run['questions'])
-    assert calls.count('submit_review') == 3
+    monkeypatch.setattr(ai_agent, 'supplement', supplement)
+    response = client.post(f'{root}/runs/{run_id}/resume', json={
+        'expected_version': 0, 'decision': 'provide_input', 'message': '第一场下午拍',
+    })
+    assert response.status_code == 200, response.text
+    operations = response.json()['draft']['operations']
+    assert operations[0]['patch'] == proposal['operations'][0]['patch']
+    assert operations[1]['patch']['start_at'] == '2026-11-10T14:00'
+
+
+def test_background_returns_run_id_then_publishes_saved_progress(client, monkeypatch):
+    from backend.ai import agent as ai_agent
+    _, root, scenes = setup(client)
+    async def propose(payload, **kwargs):
+        return candidate(scenes)
+    monkeypatch.setattr(ai_agent, 'propose', propose)
+    response = client.post(root + '/runs', json={'message': '编排拍摄', 'scope': SCOPE, 'background': True})
+    assert response.status_code == 200, response.text
+    initial = response.json()
+    assert (initial['status'], initial['current_step']) == ('running', 'understand')
+    result = client.get(root + '/runs/' + initial['id']).json()
+    assert result['status'] == 'waiting_review'
+    assert len(result['preview_operations']) == 2
+
+
+def test_background_model_failure_stops_polling_with_error(client, monkeypatch):
+    _, root, _ = setup(client)
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError('模型未配置')
+
+    monkeypatch.setattr(ModelClient, 'chat', broken)
+    response = client.post(root + '/runs', json={'message': '编排拍摄', 'scope': SCOPE, 'background': True})
+    assert response.status_code == 200, response.text
+    result = client.get(root + '/runs/' + response.json()['id']).json()
+    assert result['status'] == 'failed'
+    assert '模型配置' in result['error']
+    assert result['draft'] is None
 
 
 # 模型通信失败转成业务错误，不把半成品当成功。

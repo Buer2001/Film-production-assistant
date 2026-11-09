@@ -5,7 +5,7 @@ export const actionLabels = { add: '新增', update: '修改', cancel: '取消' 
 export const levelLabels = { block: '必须处理', conflict: '需要修改', gap: '可以保留' };
 export const statusLabels = {
   running: '处理中', waiting_input: '等待补充', waiting_review: '待审阅',
-  completed: '已完成', abandoned: '已放弃',
+  completed: '已完成', abandoned: '已放弃', failed: '生成失败',
 };
 
 /**

@@ -57,9 +57,10 @@ def task_data(row):
 # 用途：选择最新的已确认剧本依据。
 # 参数：session/pid 为会话及项目，current 控制 DAO 当前读。
 # 返回及副作用：返回剧本 ID、修订号和版本号字典，无已确认版本时返回 None。
-def source_data(session, pid, *, current=False):
+def source_data(session, pid, *, current=False, version=None):
     rows = versions.list_versions(session, pid, current=current)
-    row = next((r for r in rows if r.status == 'confirmed'), None)
+    row = next((r for r in rows if r.status == 'confirmed' and
+                (version is None or r.version_number == version)), None)
     return {'script_id': row.id, 'revision': row.revision, 'version_number': row.version_number} if row else None
 
 

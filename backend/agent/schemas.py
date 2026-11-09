@@ -95,11 +95,17 @@ class Candidate(Contract):
 
 
 # 发起一次工作；mode 为空时按首次编排处理。
+class CandidateDelta(Candidate):
+    # 只返回受补充信息影响的操作。其余操作由后端保留。
+    remove_operation_ids: list[str] = Field(default_factory=list, max_length=100)
+
+
 class RunInput(Contract):
     mode: Literal['compose', 'reschedule'] | None = None
     message: str = Field(default='', max_length=4000)
     scope: Scope | None = None
     candidate: Candidate | None = None
+    background: bool = False
 
 
 # 恢复一次暂停的工作；expected_version 防止两个请求同时推进同一次工作。
@@ -109,6 +115,11 @@ class ResumeInput(Contract):
     message: str = Field(default='', max_length=4000)
     scope: Scope | None = None
     candidate: Candidate | None = None
+    background: bool = False
+
+
+class DeepReviewInput(Contract):
+    revision: int = Field(ge=0)
 
 
 # 人工修改草稿；revision 必须匹配，旧检查和旧确认随之失效。

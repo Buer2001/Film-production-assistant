@@ -2,7 +2,7 @@
 """要求理解、候选生成、要求复核和有限修正；提示词放在 backend/agent/prompts。"""
 from pathlib import Path
 from backend.ai.planning import _request
-from backend.agent.schemas import Candidate, ReflectResult, UnderstandResult
+from backend.agent.schemas import Candidate, CandidateDelta, ReflectResult, UnderstandResult
 
 # Agent 专用提示词目录；业务提示词仍在 AI 层，Agent 的不混入。
 PROMPT_DIR = Path(__file__).parent.parent / 'agent' / 'prompts'
@@ -20,6 +20,12 @@ async def propose(payload, model=None, *, context=None):
     return await _request(payload, model, context, schema=Candidate,
                           tool_name='submit_candidate', prompt_name='propose.txt',
                           label='候选方案', operation='agent.propose', prompt_dir=PROMPT_DIR)
+
+
+async def supplement(payload, model=None, *, context=None):
+    return await _request(payload, model, context, schema=CandidateDelta,
+                          tool_name='submit_candidate_delta', prompt_name='supplement.txt',
+                          label='增量调整', operation='agent.supplement', prompt_dir=PROMPT_DIR)
 
 
 # 对照制片要求复核候选：是否满足、遗漏、越界、虚构或解释不足。

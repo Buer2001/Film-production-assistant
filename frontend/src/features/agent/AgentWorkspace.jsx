@@ -9,10 +9,10 @@ import { actionLabels, changedFields, entityLabels, groupIssues, groupOperations
 
 const phaseLabels = { all: '全部阶段', preparation: '筹备', shooting: '拍摄', closing: '收尾' };
 const reflectLabels = { ok: '模型复核通过', fixable: '模型复核要求修正', need_user: '模型复核需要制片决定',
-  skipped_manual: '制片直接提交，未做模型复核' };
+  skipped_manual: '制片直接提交，未做模型复核', optional: '程序检查已完成，可直接审阅' };
 const stepLabels = { understand: '理解要求', load: '读取资料', impact: '分析影响', propose: '生成候选',
   validate: '程序检查', reflect: '模型复核', revise: '修正方案', save_draft: '保存草稿',
-  review: '等待审阅', preflight: '执行前复核', apply: '执行', report: '汇总结果', feedback: '记录反馈' };
+  clarify: '等待补充', review: '等待审阅', preflight: '执行前复核', apply: '执行', report: '汇总结果', feedback: '记录反馈' };
 
 /**
  * 参数：value 为字段值。返回：适合直接显示的短文本，未知值一律显示待定。
@@ -26,14 +26,31 @@ function formatValue(value, references = {}) {
   return references[value] || names[value] || (typeof value === 'boolean' ? (value ? '是' : '否') : String(value));
 }
 
+// 运行中、等待补充和待审草稿共享同一份只读差异展示。
+function OperationList({ groups, references }) {
+  return <>
+      {['project_task', 'shooting_item'].map(entity => groups[entity].length > 0 && <details key={entity} open>
+        <summary>{entityLabels[entity]} · {groups[entity].length} 项</summary>
+        {groups[entity].map(op => <div className="record" key={op.op_id}>
+          <div><strong>{actionLabels[op.action] || op.action} · {operationTitle(op)}</strong>
+            {op.reason && <p>{op.reason}</p>}
+            {changedFields(op).map(field => <p key={field.key}>
+              {fieldLabel(field.key)}：{formatValue(field.before, references)} → {formatValue(field.after, references)}</p>)}
+          </div>
+
+        </div>)}
+      </details>)}
+  </>;
+}
+
 /**
  * 参数：run 为运行详情，busy 控制操作，其余为补充输入和回调。
  * 返回：当前工作的阶段、问题、待审草稿和执行结果；等待补充与等待审阅的操作分开呈现。
  */
 function RunPanel({ run, busy, answer, setAnswer, acceptUncovered, setAcceptUncovered,
-  editing, setEditing, onResume, onDiscardRun, onConfirm, onDiscardDraft, onSaveDraft, references = {} }) {
+  editing, setEditing, onResume, onDiscardRun, onConfirm, onDiscardDraft, onSaveDraft, onDeepReview, deepReview, reviewing, references = {} }) {
   const draft = run.draft;
-  const validation = draft ? draft.validation : run.validation;
+  const validation = run.status === 'waiting_review' && draft ? draft.validation : run.validation;
   const issues = groupIssues(validation);
   const groups = groupOperations(draft ? draft.operations : []);
   const uncovered = (validation && validation.uncovered) || [];
@@ -43,8 +60,20 @@ function RunPanel({ run, busy, answer, setAnswer, acceptUncovered, setAcceptUnco
     <h2>{run.mode === 'reschedule' ? '调整方案' : '计划草稿'}</h2><p className="request-brief">{run.message || '本次工作'}</p>
     <p>状态：{statusLabels[run.status] || run.status} · 当前步骤：{stepLabels[run.current_step] || run.current_step}
       {run.mode === 'reschedule' ? ' · 条件变化后重排' : ' · 协助编排'}</p>
+    {run.script_version != null && <p>剧本依据：已确认 V{run.script_version}</p>}
     {run.scope && <p>范围：{phaseLabels[run.scope.phase] || run.scope.phase}
       {run.scope.start_date && run.scope.end_date ? ` · ${run.scope.start_date} 至 ${run.scope.end_date}` : ' · 未指定日期'}</p>}
+
+    {run.status === 'running' && <p className="processing" role="status">
+      {run.current_step === 'validate' ? '正在检查日期、场次、档期和资源冲突' : `正在${stepLabels[run.current_step] || '处理'}`}
+      {run.candidate_count > 0 && ` · 已生成 ${run.candidate_count} 项候选`}
+    </p>}
+    {run.error && <p className="error" role="alert">{run.error}</p>}
+    {['running', 'waiting_input', 'failed'].includes(run.status) && run.preview_operations?.length > 0 && <details open={run.status === 'waiting_input'}>
+      <summary>候选预览 · {run.preview_operations.length} 项</summary>
+      <p>可对照候选补充要求。候选仍可能调整，确认请等审阅草稿。</p>
+      <OperationList groups={groupOperations(run.preview_operations)} references={references}/>
+    </details>}
 
     {waitingInput && <div>
       <h3>需要你补充</h3>
@@ -60,23 +89,23 @@ function RunPanel({ run, busy, answer, setAnswer, acceptUncovered, setAcceptUnco
 
     {waitingReview && draft && <div>
       <h3>待确认的联合草稿</h3>
+      <div className="plan-actions">
+        <button disabled={busy || Boolean(editing)} onClick={onDeepReview}>{reviewing ? '正在 AI 深度复核…' : 'AI 深度复核（可选）'}</button>
+      </div>
+      {deepReview && <section aria-label="AI 深度复核建议"><h3>AI 复核建议</h3>
+        <p>{deepReview.summary || (deepReview.verdict === 'ok' ? '未发现需要额外处理的问题。' : '请核对以下建议。')}</p>
+        {deepReview.findings?.length > 0 && <ul>{deepReview.findings.map((finding, index) => <li key={index}>{finding.message}</li>)}</ul>}
+      </section>}
       <p>以下内容尚未写入正式数据。修改或取消会保留原有记录，确认后才统一执行。</p>
       {draft.rationale?.summary && <p>{draft.rationale.summary}</p>}
+      {draft.rationale?.questions?.length > 0 && <details open><summary>需要核对 · {draft.rationale.questions.length} 项</summary>
+        <ul>{draft.rationale.questions.map((question, index) => <li key={index}>{question}</li>)}</ul>
+      </details>}
       {draft.rationale?.assumptions?.length > 0 && <details><summary>方案假设 · {draft.rationale.assumptions.length} 项</summary><ul>{draft.rationale.assumptions.map((text,index) => <li key={index}>{text}</li>)}</ul></details>}
       {run.impact && <p>本次分析涉及 {run.impact.task_ids?.length || 0} 项任务、{run.impact.item_ids?.length || 0} 条拍摄安排。具体修改如下。</p>}
       {run.reflect_status && <p>{reflectLabels[run.reflect_status] || run.reflect_status}</p>}
       {validation && validation.counts && <p>共 {validation.counts.task} 项任务调整、{validation.counts.shooting} 项拍摄安排调整。</p>}
-      {['project_task', 'shooting_item'].map(entity => groups[entity].length > 0 && <details key={entity} open>
-        <summary>{entityLabels[entity]} · {groups[entity].length} 项</summary>
-        {groups[entity].map(op => <div className="record" key={op.op_id}>
-          <div><strong>{actionLabels[op.action] || op.action} · {operationTitle(op)}</strong>
-            {op.reason && <p>{op.reason}</p>}
-            {changedFields(op).map(field => <p key={field.key}>
-              {fieldLabel(field.key)}：{formatValue(field.before, references)} → {formatValue(field.after, references)}</p>)}
-          </div>
-
-        </div>)}
-      </details>)}
+      <OperationList groups={groups} references={references}/>
       {['block', 'conflict', 'gap'].map(level => issues[level].length > 0 && <details key={level} open={level === 'block'}>
         <summary>{levelLabels[level]} · {issues[level].length}</summary>
         {issues[level].map((issue, index) => <p key={index} className={level === 'block' ? 'warning' : ''}>
@@ -111,7 +140,6 @@ function RunPanel({ run, busy, answer, setAnswer, acceptUncovered, setAcceptUnco
         知情保留、本次未安排的场次：{uncoveredText(run.execution.uncovered)}</p>}
     </div>}
 
-    {run.status === 'running' && <p>正在处理，请稍候。</p>}
     {run.status === 'abandoned' && <p>这次工作已放弃，没有修改正式数据。</p>}
     {!waitingReview && !waitingInput && run.draft && run.status !== 'completed' && <p>
       草稿状态：{run.draft.status}</p>}
@@ -135,6 +163,9 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
   const [editing, setEditing] = useState(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [pollError, setPollError] = useState('');
+  const [deepReview, setDeepReview] = useState(null);
+  const [reviewing, setReviewing] = useState(false);
 
   // 未保存的要求、补充及草稿编辑均锁定导航；处理期间也禁止切换，避免迟到结果归属混乱。
   useEffect(() => { if (onLockChange) onLockChange(Boolean(editing) || busy || Boolean(message.trim()) || Boolean(answer.trim())); }, [editing, busy, message, answer, onLockChange]);
@@ -162,6 +193,7 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
   const open = useCallback(async id => {
     const detail = await agentApi(pid, `/runs/${id}`, undefined, 'GET');
     setRun(detail);
+    setDeepReview(null);
     setAnswer('');
     setAcceptUncovered(false);
     setEditing(null);
@@ -181,19 +213,43 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
     return () => { if (onLockChange) onLockChange(false); };
   }, [pid]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 后端先返回运行编号。按编号串行读取已保存步骤，离开页面后停止轮询。
+  useEffect(() => {
+    if (!run?.id || run.status !== 'running') return undefined;
+    let stopped = false;
+    let timer;
+    const id = run.id;
+    async function poll() {
+      try {
+        const next = await agentApi(pid, `/runs/${id}`, undefined, 'GET');
+        if (stopped) return;
+        setPollError('');
+        setRun(current => current?.id === id && next.version >= current.version ? next : current);
+        if (next.status !== 'running') { refresh().catch(() => {}); return; }
+      } catch (caught) {
+        if (stopped) return;
+        setPollError(`暂时无法更新进度，正在重试。${caught.message}`);
+      }
+      timer = window.setTimeout(poll, 1200);
+    }
+    poll();
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [pid, run?.id, run?.status, refresh]);
+
   /**
    * 参数：event 为表单事件。按说明发起一次工作，范围留空时由助手自行判断。
    */
   async function startWork(event) {
     event.preventDefault();
     const targetText = target === 'shooting' ? '本次只调整拍摄安排，不修改项目任务。' : target === 'tasks' ? '本次只调整项目任务，不修改拍摄安排。' : '本次允许联合调整项目任务和拍摄安排。';
-    const body = { message: `${message}\n${targetText}`, mode };
+    const body = { message: `${message}\n${targetText}`, mode, background: true };
     if (scope.start_date && scope.end_date) {
       body.scope = { phase: scope.phase, start_date: scope.start_date, end_date: scope.end_date, include_tasks: target !== 'shooting', include_shooting: target !== 'tasks' };
     }
     await act(async () => {
       const created = await agentApi(pid, '/runs', body);
       setRun(created);
+      setDeepReview(null);
       setMessage('');
       await refresh();
     });
@@ -203,14 +259,25 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
    * 参数：decision 为 provide_input 或 discard。补充后重新读取正式资料继续推进。
    */
   async function resume(decision) {
-    const body = { expected_version: run.version, decision };
+    const body = { expected_version: run.version, decision, background: decision === 'provide_input' };
     if (decision === 'provide_input' && answer.trim()) body.message = answer;
     await act(async () => {
-      await agentApi(pid, `/runs/${run.id}/resume`, body);
-      await open(run.id);
+      const resumed = await agentApi(pid, `/runs/${run.id}/resume`, body);
+      setRun(resumed);
+      setDeepReview(null);
       setAnswer('');
       await refresh();
     });
+  }
+
+  async function reviewDraft() {
+    setReviewing(true);
+    try {
+      const result = await act(() => agentApi(pid, `/runs/${run.id}/deep-review`, { revision: run.draft.revision }));
+      if (result) setDeepReview(result);
+    } finally {
+      setReviewing(false);
+    }
   }
 
   async function confirmDraft() {
@@ -254,11 +321,12 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
     </aside>
     <div className="agent-content">
       {error && <div role="alert" className="error">{error}<button onClick={() => setError('')}>关闭</button></div>}
-      {busy && <p className="processing" role="status">正在读取资料、生成或检查方案，请稍候。完成后会在这里显示结果。</p>}
+      {busy && !reviewing && run?.status !== 'running' && <p className="processing" role="status">正在提交请求…</p>}
+      {pollError && run?.status === 'running' && <p role="status">{pollError}</p>}
       {run && <ol className="work-progress" aria-label="处理阶段">{[['理解要求',['understand','load','impact','clarify']],['生成检查',['propose','validate','reflect','revise','save_draft']],['审阅确认',['review','preflight']],['执行完成',['apply','report','feedback']]].map(([label,steps]) => <li key={label} aria-current={steps.includes(run.current_step) ? 'step' : undefined}>{label}</li>)}</ol>}
       {!run ? <section className="agent-compose"><h2>这次需要做什么？</h2><p>说明目标，助手生成草稿；你审阅确认后再应用。</p>
         <div className="mode-options" role="group" aria-label="助手工作模式"><button type="button" disabled={busy} aria-pressed={mode === 'compose'} onClick={() => setMode('compose')}><strong>生成计划</strong><span>从现有资料编排任务和拍摄安排</span></button><button type="button" disabled={busy} aria-pressed={mode === 'reschedule'} onClick={() => setMode('reschedule')}><strong>调整已有计划</strong><span>分析条件变化，尽量保留无关安排</span></button></div>
-        {context && <div className="context-strip"><strong>本次可参考的项目资料</strong><span>{context.shooting.scenes.length} 场正式剧本 · {context.plan.tasks.length} 项任务 · {context.shooting.items.filter(i => i.data.status !== 'cancelled').length} 条安排</span><span>开拍 {context.plan.settings.shoot_start || '待设置'} · 杀青 {context.plan.settings.shoot_end || '待设置'}</span></div>}
+        {context && <div className="context-strip"><strong>本次可参考的项目资料</strong><span>{context.shooting.scenes.filter(scene => scene.script_version === context.plan.source?.version_number).length} 场最新已确认剧本 · {context.plan.tasks.length} 项任务 · {context.shooting.items.filter(i => i.data.status !== 'cancelled').length} 条安排</span><span>开拍 {context.plan.settings.shoot_start || '待设置'} · 杀青 {context.plan.settings.shoot_end || '待设置'}</span></div>}
         <form onSubmit={startWork}>
           <label>处理内容<select disabled={busy} value={target} onChange={e => setTarget(e.target.value)}><option value="both">项目任务和拍摄安排</option><option value="shooting">拍摄大计划</option><option value="tasks">项目日程任务</option></select></label>
           <label>你的要求<textarea rows={4} disabled={busy} maxLength={4000} value={message} placeholder={mode === 'compose' ? '希望拍哪些场次？有哪些固定时间或优先要求？' : '什么条件变了？哪些安排必须保留？'} onChange={e => setMessage(e.target.value)}/></label>
@@ -267,7 +335,7 @@ export default function AgentWorkspace({ pid, onLockChange, onChanged, initialIn
           <details><summary>更多范围设置</summary><label>任务阶段<select disabled={busy} value={scope.phase} onChange={e => setScope({...scope,phase:e.target.value})}>{Object.entries(phaseLabels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></label><p>日期已按项目节点建议填写，可以修改。留空时助手需判断范围；有明确限制请写入要求。</p></details>
           <div className="form-actions"><button className="primary" disabled={busy || !message.trim()}> {mode === 'compose' ? '生成计划草稿' : '分析影响并生成调整草稿'}</button>{message && <button type="button" disabled={busy} onClick={() => setMessage('')}>清空要求</button>}</div>
         </form>
-      </section> : <section className="agent-result"><RunPanel run={run} busy={busy} answer={answer} setAnswer={setAnswer} acceptUncovered={acceptUncovered} setAcceptUncovered={setAcceptUncovered} editing={editing} setEditing={setEditing} onResume={resume} onDiscardRun={() => resume('discard')} onConfirm={confirmDraft} onDiscardDraft={discardDraft} onSaveDraft={saveDraft} references={Object.fromEntries([
+      </section> : <section className="agent-result"><RunPanel run={run} busy={busy} answer={answer} setAnswer={setAnswer} acceptUncovered={acceptUncovered} setAcceptUncovered={setAcceptUncovered} editing={editing} setEditing={setEditing} onResume={resume} onDiscardRun={() => resume('discard')} onConfirm={confirmDraft} onDiscardDraft={discardDraft} onSaveDraft={saveDraft} onDeepReview={reviewDraft} deepReview={deepReview} reviewing={reviewing} references={Object.fromEntries([
         ...(context?.shooting.people || []).map(p => [p.id,p.name]),
         ...(context?.shooting.resources || []).map(r => [r.id,r.data.title]),
         ...(context?.shooting.scenes || []).map(scene => [scene.id,`第${scene.scene_number}场 · ${scene.location}`]),

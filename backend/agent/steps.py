@@ -3,6 +3,8 @@
 from datetime import date
 from backend.ai import agent as ai_agent
 from backend.agent.context import build_run_context
+from backend.agent.adjustments import keep_version_operations, merge_delta, is_version_only
+from backend.common.errors import BusinessError
 from backend.service import agent_work, planning, shooting
 
 # 自检预算：修正最多两轮、模型调用总数上限，避免无进展时反复调用。
@@ -43,6 +45,10 @@ def _out_of_budget(state):
 async def step_understand(session, pid, run, payload):
     state = run.state_json or {}
     patch, columns = {}, {}
+    version = state.get('script_version')
+    if version is not None and not planning.source_data(session, pid, version=version):
+        return {'next': 'clarify', 'patch': {'questions': [f'V{version} 尚未确认，请指定已确认的剧本版本。']},
+                'columns': {}}
     if not state.get('scope') and state.get('message') and not _out_of_budget(state):
         # 读快照后先提交，等待模型期间不持有业务事务和项目锁。
         context = build_run_context(session, pid, state)
@@ -81,7 +87,8 @@ async def step_understand(session, pid, run, payload):
 async def step_load(session, pid, run, payload):
     plan = planning.read(session, pid)
     data = shooting.read(session, pid)
-    source = plan['source']
+    version = (run.state_json or {}).get('script_version')
+    source = plan['source'] if version is None else planning.source_data(session, pid, version=version)
     return {'next': 'impact' if run.mode == 'reschedule' else 'propose',
             'patch': {'source': source, 'settings': plan['settings'], 'questions': []},
             'columns': {'base_plan_revision': plan['revision'], 'base_project_revision': data['revision'],
@@ -112,12 +119,64 @@ async def step_impact(session, pid, run, payload):
     return {'next': 'propose', 'patch': {'impact': impact}, 'columns': {}}
 
 
-# 形成候选方案：制片已提交候选时直接使用，否则由模型生成。
+# 补充时保留原候选。仅指定版本可直接删去其他版本的操作，再补缺失场次。
+async def _adjust_candidate(session, pid, state, candidate):
+    data = shooting.read(session, pid)
+    source = state.get('source')
+    original = candidate['operations']
+    operations = keep_version_operations(original, data, source)
+    candidate = {**candidate, 'operations': operations, 'questions': []}
+    only_version = is_version_only(state['supplement'])
+    missing = set()
+    if only_version:
+        if len(operations) == len(original) or not source or not (state.get('scope') or {}).get('include_shooting', True):
+            return candidate, 0
+        try:
+            view = shooting.plan_item_ops(session, pid, [op for op in operations if op['entity'] == 'shooting_item'])
+        except BusinessError:
+            # 先交由程序检查指出已有操作的问题，不额外调用模型。
+            return candidate, 0
+        planned = {row['data'].get('scene_id') for row in view if row['data']['status'] != 'cancelled'}
+        missing = {row['id'] for row in data['scenes'] if row['script_id'] == source['script_id']} - planned
+        if not missing:
+            return candidate, 0
+
+    if _out_of_budget(state):
+        raise BusinessError(422, '模型调用次数已达上限，请缩小调整范围后重新发起')
+    context = build_run_context(session, pid, state)
+    if only_version:
+        context['scenes'] = [row for row in context['scenes'] if row['id'] in missing]
+    session.commit()
+    delta = await ai_agent.supplement({**context, 'latest_supplement': state['supplement'],
+                                      'only_fill_scenes': only_version, 'missing_scene_ids': sorted(missing),
+                                      'existing_operations': [{k: v for k, v in op.items() if k != 'before'}
+                                                              for op in operations]}, context={'project_id': pid})
+    if only_version:
+        # 版本补排只接收指定缺失场次的新安排，其他候选不允许被模型改写。
+        existing_ids = {op['op_id'] for op in operations}
+        added = []
+        for op in delta['operations']:
+            scene_id = op['patch'].get('scene_id')
+            if (op['op_id'] not in existing_ids and op['entity'] == 'shooting_item' and op['action'] == 'add'
+                    and op['patch'].get('kind', 'shoot') == 'shoot' and isinstance(scene_id, str) and scene_id in missing):
+                added.append(op)
+                missing.remove(scene_id)
+        delta = {**delta, 'operations': added, 'remove_operation_ids': []}
+    else:
+        delta = {**delta, 'operations': keep_version_operations(delta['operations'], data, source)}
+    return merge_delta(candidate, delta), 1
+
+
+# 形成候选方案：已有候选只按补充做增量调整，首次生成只使用选中的已确认版本。
 async def step_propose(session, pid, run, payload):
     state = run.state_json or {}
     candidate = state.get('candidate') or {}
     if candidate.get('operations'):
-        return {'next': 'validate', 'patch': {}, 'columns': {}}
+        patch = {}
+        if state.get('supplement'):
+            candidate, calls = await _adjust_candidate(session, pid, state, candidate)
+            patch = {'candidate': candidate, 'supplement': None, 'model_calls': (state.get('model_calls') or 0) + calls}
+        return {'next': 'validate', 'patch': patch, 'columns': {}}
     if _out_of_budget(state):
         return {'next': 'clarify', 'patch': {'questions': ['模型调用次数已达上限，请缩小范围后重试。']},
                 'columns': {}}
@@ -126,7 +185,8 @@ async def step_propose(session, pid, run, payload):
     result = await ai_agent.propose(context, context={'project_id': pid})
     # 来源固定标记为模型，人员落实字段由业务规则继续拦截。
     result['origin'] = 'model'
-    return {'next': 'validate', 'patch': {'candidate': result, 'model_calls': _spent(state)},
+    result['operations'] = keep_version_operations(result['operations'], shooting.read(session, pid), state.get('source'))
+    return {'next': 'validate', 'patch': {'candidate': result, 'supplement': None, 'model_calls': _spent(state)},
             'columns': {}}
 
 
@@ -136,8 +196,9 @@ async def step_validate(session, pid, run, payload):
     validation = agent_work.inspect_candidate(session, pid, run)
     candidate = {**((run.state_json or {}).get('candidate') or {}),
                  'operations': validation.pop('operations')}
-    patch = {'validation': validation, 'candidate': candidate, 'questions': validation['questions']}
-    return {'next': 'clarify' if validation['blocked'] else 'reflect',
+    patch = {'validation': validation, 'candidate': candidate, 'questions': validation['questions'],
+             'reflect_status': 'skipped_manual' if candidate.get('origin') == 'manual' else 'optional'}
+    return {'next': 'clarify' if validation['blocked'] else 'save_draft',
             'patch': patch, 'columns': {}}
 
 

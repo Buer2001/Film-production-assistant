@@ -66,6 +66,34 @@ def start(c, root, data, mode='compose'):
     return response.json()
 
 
+def test_unknown_shooting_kind_is_saved_as_other(client):
+    pid, root, scenes = setup(client)
+    data = candidate(scenes)
+    data['operations'][1]['patch'] = {
+        'title': '收工', 'kind': 'wrap',
+        'start_at': '2026-11-10T18:00', 'end_at': '2026-11-10T18:30',
+    }
+    run = start(client, root, data)
+    assert run['status'] == 'waiting_review'
+    draft = run['draft']
+    assert draft['operations'][1]['patch']['kind'] == 'other'
+    result = client.post(root + f'/drafts/{draft["id"]}/confirm',
+                         json={'revision': draft['revision'], 'accept_uncovered': True})
+    assert result.status_code == 200, result.text
+    saved = client.get(f'/api/projects/{pid}/shooting').json()['items'][0]['data']
+    assert (saved['title'], saved['kind']) == ('收工', 'other')
+
+
+def test_invalid_shooting_time_reports_draft_issue(client):
+    _, root, scenes = setup(client)
+    data = candidate(scenes)
+    data['operations'][1]['patch']['start_at'] = '不是时间'
+    run = start(client, root, data)
+    assert run['status'] == 'waiting_input'
+    assert any(issue['code'] == 'item_invalid' and 'start_at' in issue['message']
+               for issue in run['validation']['issues'])
+
+
 # 联合草稿同时包含任务和拍摄安排；未排场次必须显式知情后才允许确认。
 def test_compose_saves_joint_draft_and_requires_uncovered_confirmation(client):
     pid, root, scenes = setup(client)

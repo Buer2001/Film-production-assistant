@@ -1,7 +1,7 @@
 # 文件职责：定义安排、日志和通告补充信息，拒绝未知字段及含时区的本地时间。
 from datetime import datetime, date
-from typing import Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Literal, get_args
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class Contract(BaseModel):
@@ -19,10 +19,19 @@ def check_times(start, end):
             raise ValueError('结束时间必须晚于开始时间')
 
 
+ItemKind = Literal['shoot', 'transfer', 'meal', 'makeup', 'lighting', 'set', 'other']
+
+
+# 类型只是展示分类，未知值归入「其他」，保留安排原名称和备注。
+def normalize_item_kind(value):
+    kind = value.strip().lower() if isinstance(value, str) else None
+    return kind if kind in get_args(ItemKind) else 'other'
+
+
 # 安排内的稳定 ID 用于身份及占用检查，场地文字和镜头数只用于人工说明及估时。
 class ItemData(Contract):
     title: str = Field(min_length=1, max_length=200)
-    kind: Literal['shoot', 'transfer', 'meal', 'makeup', 'lighting', 'set', 'other'] = 'shoot'
+    kind: ItemKind = 'shoot'
     status: Literal['planned', 'cancelled'] = 'planned'
     start_at: datetime
     end_at: datetime
@@ -33,6 +42,11 @@ class ItemData(Contract):
     shots: int | None = Field(default=None, ge=0, le=10000)
     reshoot_log_id: str | None = Field(default=None, min_length=1, max_length=36)
     notes: str = Field(default='', max_length=10000)
+
+    @field_validator('kind', mode='before')
+    @classmethod
+    def normalize_kind(cls, value):
+        return normalize_item_kind(value)
 
     @model_validator(mode='after')
     def valid(self):

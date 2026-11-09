@@ -5,6 +5,7 @@ from backend.dao import agent as dao, project as projects
 from backend.dao.event import add_event
 from backend.dao.script import scene as scenes
 from backend.service.project import get_project
+from backend.schemas.shooting import normalize_item_kind
 from backend.service import planning, shooting
 from backend.tools import agent_checks
 from backend.tools import shooting as shooting_rules
@@ -106,7 +107,7 @@ def _uncovered(session, pid, run, view):
     scope = state.get('scope') or {}
     if run.mode != 'compose' or not scope.get('include_shooting', True):
         return []
-    source = planning.source_data(session, pid)
+    source = planning.source_data(session, pid, version=state.get('script_version'))
     if not source:
         return []
     confirmed = [{'id': row.id, 'scene_number': row.scene_number, 'location': row.location}
@@ -120,6 +121,8 @@ def _with_before(session, pid, operations):
     items = {row['id']: row['data'] for row in shooting.read(session, pid)['items']}
     enriched = []
     for op in operations:
+        if op['entity'] == 'shooting_item' and 'kind' in op['patch']:
+            op = {**op, 'patch': {**op['patch'], 'kind': normalize_item_kind(op['patch']['kind'])}}
         if op['action'] == 'add' or op.get('before'):
             enriched.append(op)
             continue
@@ -322,7 +325,9 @@ def confirm(session, pid, draft_id, request):
     data = shooting.read(session, pid)
     if plan['revision'] != run.base_plan_revision or data['revision'] != run.base_project_revision:
         raise BusinessError(409, '正式数据已变化，请重新加载后再确认')
-    if (plan['source'] or {}) != (run.source_json or {}):
+    version = (run.state_json or {}).get('script_version')
+    source = plan['source'] if version is None else planning.source_data(session, pid, version=version)
+    if (source or {}) != (run.source_json or {}):
         raise BusinessError(409, '剧本来源已变化，请重新生成建议')
 
     # 条件领取草稿状态：两个请求同时确认时只有一个能继续。
@@ -378,15 +383,19 @@ def confirm(session, pid, draft_id, request):
 
 # 序列化运行记录；等待中的工作据此展示当前步骤、问题和待审草稿。
 # 已确认的草稿和执行结果也要返回，审阅页面才能展示实际做了什么、哪些通告需要复核。
-def run_dict(session, run):
+def run_dict(session, run, *, include_preview=True):
     state = run.state_json or {}
     draft = dao.get_draft(session, run.project_id, run.draft_id) if run.draft_id else dao.pending_draft(session, run.id)
     execution = dao.get_execution(session, draft.id, draft.revision) if draft is not None else None
+    operations = (state.get('candidate') or {}).get('operations') or []
     return {'id': run.id, 'project_id': run.project_id, 'mode': run.mode, 'status': run.status,
             'current_step': run.current_step, 'version': run.version, 'message': run.request_text,
             'scope': state.get('scope'), 'questions': state.get('questions') or [],
             'validation': state.get('validation'), 'impact': state.get('impact'),
             'reflect_status': state.get('reflect_status'),
+            'script_version': (state.get('source') or {}).get('version_number'),
+            'candidate_count': len(operations), 'preview_operations': operations if include_preview else [],
+            'error': state.get('error'),
             'draft': draft_dict(draft) if draft is not None else None,
             'execution': execution.result_json if execution is not None else None}
 

@@ -10,6 +10,7 @@ from backend.common.database.base import uid
 from backend.dao import agent as agent_dao
 from backend.service.event import save_chat
 from backend.ai.client import ModelClient
+from backend.common.logging.config import logger
 
 # 单次请求最多推进的步骤数；超出说明转换有问题，不能无限循环。
 MAX_STEPS = 12
@@ -39,6 +40,27 @@ async def advance(session, pid, run, payload=None):
         if run.status != 'running':
             return run
     raise BusinessError(422, '步骤数量超出上限，请缩小范围后重试')
+
+
+# HTTP 响应发出后用独立会话推进。失败也写入运行状态，轮询页面能收到具体结果。
+async def advance_background(sessions, pid, run_id):
+    with sessions() as session:
+        work = agent_dao.get_run(session, pid, run_id)
+        if work is None or work.status != 'running':
+            return
+        try:
+            await advance(session, pid, work)
+        except Exception as exc:
+            version = work.version
+            session.rollback()
+            # 版本冲突表示另一个执行者接手，不能覆盖其状态。
+            if isinstance(exc, BusinessError) and exc.status_code == 409:
+                return
+            logger.warning('agent.background_failed', extra={'error_type': type(exc).__name__, 'project_id': pid})
+            detail = exc.detail if isinstance(exc, BusinessError) else '生成计划失败，请重新发起或查看服务日志。'
+            state = {**(work.state_json or {}), 'error': detail}
+            agent_dao.claim_run(session, run_id, version, fields={'status': 'failed', 'state_json': state})
+            session.commit()
 
 
 # 接收会话 s、项目 pid、对话 request 及可注入 model；返回会话 ID、回答和轨迹，最多执行八轮工具调用并保存聊天事件。

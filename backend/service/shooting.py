@@ -1,7 +1,9 @@
 # 文件职责：管理拍摄计划和实际日志，汇集正式来源；版本、业务写入和事件处于同一事务。
 from backend.common.errors import BusinessError
 from backend.common.database.base import uid
+from backend.common.logging.validation import diagnostic_summary, validation_diagnostics
 from backend.schemas.shooting import ItemData
+from pydantic import ValidationError
 from backend.dao import shooting as dao, project as projects
 from copy import deepcopy
 from backend.dao.event import add_event
@@ -80,15 +82,24 @@ def prepare_item(s, pid, data, *, current, source):
     return data
 
 
+# 草稿字段校验失败时返回可审阅的业务问题，避免一个无效字段让整个请求返回 500。
+def _validate_item(data, index):
+    try:
+        return ItemData.model_validate(data).model_dump(mode='json')
+    except ValidationError as exc:
+        summary = diagnostic_summary(validation_diagnostics(exc, ItemData))
+        raise BusinessError(422, f'第 {index} 项拍摄安排：{summary}') from exc
+
+
 # 把联合草稿的拍摄安排操作合并成候选视图并校验，供提交前检查使用；不写库。
 # locked=True 用于统一执行事务内，读取领取项目版本之后的当前资料。
 def plan_item_ops(s, pid, operations, *, locked=False):
     source = facts(s, pid, locked=locked)
     current = {r['id']: r['data'] for r in source['items']}
     final = {key: deepcopy(value) for key, value in current.items()}
-    for op in operations:
+    for index, op in enumerate(operations, start=1):
         if op['action'] == 'add':
-            data = ItemData(**op['patch']).model_dump(mode='json')
+            data = _validate_item(op['patch'], index)
             prepare_item(s, pid, data, current=None, source=source)
             final[op['temp_id']] = data
         elif op['action'] == 'update':
@@ -96,7 +107,7 @@ def plan_item_ops(s, pid, operations, *, locked=False):
             if target not in current:
                 raise BusinessError(422, '拍摄安排不存在或不属于本项目')
             merged = {**current[target], **op['patch']}
-            data = ItemData(**merged).model_dump(mode='json')
+            data = _validate_item(merged, index)
             prepare_item(s, pid, data, current=dao.get_item(s, pid, target), source=source)
             final[target] = data
         else:
